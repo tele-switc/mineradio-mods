@@ -14,6 +14,17 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+function pickRandomSubset(list, maxCount) {
+  if (!Array.isArray(list) || !list.length) return [];
+  if (list.length <= maxCount) return list.slice();
+  const copy = list.slice();
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, maxCount);
+}
+
 function tasteNormalizeText(value) {
   return String(value || '').normalize('NFKC').toLowerCase()
     .replace(/[（(【\[].*?[）)】\]]/g, ' ')
@@ -21,20 +32,90 @@ function tasteNormalizeText(value) {
     .trim();
 }
 
+function looksLikeBiliUploader(name) {
+  const n = String(name || '').trim();
+  if (!n) return true;
+  if (/xc_|_phonk|喵喵|良方|音乐台|录音棚|影视|恒心|千江|胜音乐|THIS-|UP主|搬运|剪辑|字幕组|频道|小程|台$/i.test(n)) return true;
+  if (/^(未知|unknown|佚名|群星)$/i.test(n)) return true;
+  if (n.length > 18) return true;
+  return false;
+}
+
+function extractRealArtist(name, currentArtist) {
+  if (currentArtist && !looksLikeBiliUploader(currentArtist)) return currentArtist;
+  const raw = String(name || '').trim();
+  const dashMatch = raw.match(/^([^\-–—【《]{1,15})\s*[-–—]\s*(.+)$/);
+  if (dashMatch) {
+    const candidate = dashMatch[1].trim();
+    if (candidate && !looksLikeBiliUploader(candidate) && candidate.length <= 15) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
 function cleanTasteQuery(raw) {
   let text = String(raw || '').trim();
   if (!text) return '';
-  const quoted = text.match(/《([^》]{1,60})》/);
-  if (quoted && quoted[1].trim()) {
-    const after = text.slice(quoted.index + quoted[0].length).replace(/^[^\w\u4e00-\u9fff]+/, ' ').trim();
-    text = quoted[1].trim() + (after ? ' ' + after : '');
+
+  // 1. 如果有书名号《...》，优先提取
+  const bookQuoted = text.match(/《([^》]{1,60})》/);
+  if (bookQuoted && bookQuoted[1].trim()) {
+    const after = text.slice(bookQuoted.index + bookQuoted[0].length).replace(/^[^\w\u4e00-\u9fff]+/, ' ').trim();
+    text = bookQuoted[1].trim() + (after ? ' ' + after : '');
+  } else {
+    // 2. 如果没有《》，但有“...”或「...」或"..."
+    const quoted = text.match(/[\u201c\u0022\u300c]([^\u201d\u0022\u300d]{1,60})[\u201d\u0022\u300d]/);
+    if (quoted && quoted[1].trim()) {
+      text = quoted[1].trim();
+    }
   }
+
+  // 3. 去掉开头的【...】如果后面还有有效歌名/内容
+  const bracketMatch = text.match(/^【([^】]+)】\s*(.+)$/);
+  if (bracketMatch) {
+    const inside = bracketMatch[1];
+    const rest = bracketMatch[2];
+    if (/合集|歌单|精选|系列/.test(inside)) {
+      const tagCore = inside.replace(/合集|歌单|精选|系列/g, '').trim();
+      text = (tagCore ? tagCore + ' ' : '') + rest;
+    } else {
+      text = rest;
+    }
+  }
+
+  // 4. 清理表情、各种合集长描述与口水营销词
   text = text
     .replace(/[“”\u0027\u0022‘’]/g, '')
-    .replace(/全收集\s*\d+\s*首|合集\s*\d+\s*首|百万级录音棚听|高音质|无损|完整版|官方版|超清|4K/gi, ' ')
+    .replace(/[⚡🔥✨🎧💥🎵]/g, ' ')
+    .replace(/一口气听完\d*首?|精选\d*首?|\d+小时轮番轰炸|全网爆火|听到爽爆|爽爆|震撼全景声|单曲循环|死去的回忆开始攻击我/gi, ' ')
+    .replace(/全收集\s*\d+\s*首|合集\s*\d+\s*首|百万级录音棚听|高音质|无损|完整版|官方版|超清|4K|Hi-?Res|双音轨|KTV版|国语|伴奏|0\.\d+降调/gi, ' ')
+    .replace(/合集\s*\d*\s*首?|全收集\s*\d*\s*首?/gi, ' ')
     .replace(/[|｜].*$/, ' ')
+    .replace(/[(\[（【][^)\]）】]*(合集|串烧|小时|轮番轰炸|精选)[^)\]）】]*[)\]）】]/g, ' ')
+    .replace(/，?都是近期.*|，?直接听到.*|，?近期全网.*|[()（）]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  // 5. 常见UP主/作者后缀剥离
+  text = text.replace(/\s*(小程xc_phonk|龍龍喵喵|心动音乐台|忆音的恒心呀|THIS-FEELINGS|XSMusic昕胜音乐|千江有水_)$/i, '').trim();
+
+  // 6. 如果包含类似 "刀酱 - 5:20AM" 的结构，提取歌名或歌手
+  const dashMatch = text.match(/^([^-–—]+)\s*[-–—]\s*(.+)$/);
+  if (dashMatch) {
+    text = dashMatch[2].trim() || text;
+  }
+
+  // 7. 相邻重复单词去重（如 "巴西FUNK 巴西FUNK" -> "巴西FUNK"）
+  const parts = text.split(/\s+/);
+  const deduped = [];
+  parts.forEach(p => {
+    if (!deduped.length || deduped[deduped.length - 1].toLowerCase() !== p.toLowerCase()) {
+      deduped.push(p);
+    }
+  });
+  text = deduped.join(' ');
+
   return text.length > 48 ? text.slice(0, 48).trim() : text;
 }
 
@@ -42,6 +123,11 @@ function tasteKeywordLooksUseful(raw) {
   const text = String(raw || '').trim().replace(/\s+/g, ' ');
   if (!text || text.length > 60) return false;
   if (/^(undefined|null|nan|test\d*)$/i.test(text)) return false;
+  // 剔除输入法未上屏拼音（如 xiong'chu'mo, fonkhe'ji, ge'qv 等）
+  if (/[\u0027\u2019]/.test(text)) return false;
+  if (/^[a-z0-9]+$/i.test(text) && text.length > 6 && !/^(funk|phonk|brazil|tiktok|remix|lofi|rock|jazz|pop|edm)$/i.test(text)) {
+    if (/[aeiou]{3,}|[^aeiou]{4,}/i.test(text)) return false;
+  }
   if (/^[\x00-\x7F]+$/.test(text) && text.replace(/[^a-z0-9]/gi, '').length < 3) return false;
   if (/^[^\w\u4e00-\u9fff]+$/.test(text)) return false;
   return true;
@@ -74,20 +160,34 @@ function tasteTitleKey(song) {
 
 function tasteArtistKey(song) {
   const raw = String(song && song.artist || '');
-  const primary = raw.split(/\s*\/\s*|\s*,\s*/)[0] || raw;
+  const primary = raw.split(/\s*[\/,|&、]\s*/)[0] || raw;
   return tasteNormalizeText(primary);
+}
+
+function tasteAllArtistKeys(song) {
+  const raw = String(song && song.artist || '');
+  return raw.split(/\s*[\/,|&、]\s*|\s+feat\.?\s+|\s+ft\.?\s+/i)
+    .map(a => tasteNormalizeText(a))
+    .filter(Boolean);
 }
 
 function recommendationNoisePenalty(song, tasteText) {
   tasteText = String(tasteText || '').toLowerCase();
   const text = String(song && song.name || '').toLowerCase();
+  const artist = String(song && song.artist || '').toLowerCase();
   let penalty = 0;
   if (/翻唱|cover|翻自/.test(text) && !/翻唱|cover/.test(tasteText)) penalty += 26;
   if (/伴奏|karaoke|instrumental|纯音乐/.test(text) && !/伴奏|纯音乐|instrumental/.test(tasteText)) penalty += 32;
   if (/\blive\b|现场/.test(text) && !/live|现场/.test(tasteText)) penalty += 12;
-  if (/\bdj\b|remix|混音/.test(text) && !/dj|串烧|mix/.test(tasteText)) penalty += 10;
-  if (/加速|降调|slowed|sped up/.test(text) && !/加速|降调|dj|串烧/.test(tasteText)) penalty += 10;
-  if (/铃声|彩铃|试听|片段|教学|讲解|reaction/i.test(text)) penalty += 40;
+  // DJ / 土嗨 / 慢摇 / 车载 / 夜店 / 混音：如果用户历史没有显式包含 dj/慢摇，给予重罚排除
+  const isDjArtist = /(^|[\s\/·])(dj|dj\b)[\u4e00-\u9fff\w]*/i.test(artist);
+  const isDjTitle = /dj版|慢摇|车载|电音版|土嗨|夜店|喊麦|加速版|降调|升调|消音伴奏|纯伴奏|变速|倍速/i.test(text);
+  if ((isDjArtist || isDjTitle) && !/dj|串烧|慢摇|mix/i.test(tasteText)) {
+    penalty += isDjArtist ? 75 : 55;
+  } else if (/\bdj\b|remix|混音/.test(text) && !/dj|串烧|mix/.test(tasteText)) {
+    penalty += 15;
+  }
+  if (/铃声|彩铃|试听|片段|教学|讲解|reaction|开箱|评测/i.test(text)) penalty += 50;
   return penalty;
 }
 
@@ -142,8 +242,13 @@ function recommendationBiliMusicLike(song) {
   const duration = Number(song && song.duration) || 0;
   if (duration && duration < 45) return false;
   if (duration > 7200) return false;
+  const playCount = Number(song && song.playCount) || 0;
+  // 质量门槛：播放量低于 3000 的冷门/录音/无质量保证视频直接淘汰
+  if (playCount > 0 && playCount < 3000) return false;
   const title = String(song && song.name || '');
   const category = String(song && song.categoryName || '');
+  // 排除杂谈、测评、教程、分期、倍速整活、Reaction、搞笑挑战等干扰项
+  if (/讲解|解说|杂谈|吐槽|测评|教程|教学|第[一二三四五六七八九十\d]+期|第[一二三四五六七八九十\d]+弹|倍速|从快.*到慢|从慢.*到快|慢速|reaction|开箱|评测|挑战/i.test(title)) return false;
   return song && song.musicCategory === true ||
     /完整|纯享|原声|主题曲|歌曲|纯音乐|无损|hi-?res|合集|串烧|bgm|音乐|翻唱|演奏|live|现场/i.test(title) ||
     /音乐|MV|翻唱|演奏|现场|歌曲|纯享|古风|国风/.test(category);
@@ -151,10 +256,22 @@ function recommendationBiliMusicLike(song) {
 
 function recommendationBiliScorePenalty(song) {
   const duration = Number(song && song.duration) || 0;
+  const playCount = Number(song && song.playCount) || 0;
   let penalty = 0;
   if (duration > 3600) penalty += Math.min(30, 10 + (duration - 3600) / 600);
   if (duration && duration < 90) penalty += 10;
   if (song && song.isCompilation) penalty += 6;
+
+  // 播放量与热度质量阶梯奖励/惩罚（大众耳朵质检）
+  if (playCount >= 500000) {
+    penalty -= 24; // 几十万以上播放的真正大热门，大幅优先
+  } else if (playCount >= 100000) {
+    penalty -= 14; // 十万级以上优质曲目，优先
+  } else if (playCount >= 30000) {
+    penalty -= 6;
+  } else if (playCount > 0 && playCount < 10000) {
+    penalty += 15; // 播放量偏低的边缘视频，压后
+  }
   return penalty;
 }
 
@@ -291,11 +408,18 @@ function extractTasteSeeds(clientSeeds) {
                     songMap.set(key, { name: s.name, artist: s.artist, plays, listenMs: ms, raw: s });
                   }
                   seeds.heardSongs.push({ name: s.name, artist: s.artist });
+                  // 尝试从歌名中还原真实的音乐人名字（如 "刀酱 - 5:20AM" -> "刀酱"）
+                  const realArtist = extractRealArtist(s.name, s.artist);
+                  if (realArtist) {
+                    artistMap.set(realArtist, (artistMap.get(realArtist) || 0) + Number(s.plays || 1));
+                  }
                 });
               }
               if (stats.artists) {
                 Object.values(stats.artists).forEach(a => {
                   if (!a || !a.name) return;
+                  // 过滤 B 站纯视频 UP 主/搬运号/音效频道，避免把非歌手塞进网易云搜索
+                  if (looksLikeBiliUploader(a.name)) return;
                   artistMap.set(a.name, (artistMap.get(a.name) || 0) + Number(a.plays || 1));
                 });
               }
@@ -389,9 +513,12 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
     if (provider === 'netease' && /^\d+$/.test(String(directId || ''))) return String(directId);
     const query = cleanTasteQuery(anchor.name || raw.name);
     if (!query) return '';
-    const found = await searchNcm(query, 8);
     const targetName = tasteNormalizeText(query);
     const targetArtist = tasteNormalizeText(anchor.artist || '');
+    // 如果是 B 站 UP 主或没有确切知名歌手，且歌名只是短纯英文单词（如 free/golden/stay/one 等），
+    // 在网易云搜此类单词必定匹配到八竿子打不着的老歌，直接跳过网易云，交给 B 站处理
+    if (/^[a-z0-9\s]{1,7}$/i.test(query.trim()) && (!targetArtist || looksLikeBiliUploader(anchor.artist))) return '';
+    const found = await searchNcm(query, 8);
     const targetDuration = Number(anchor.duration || raw.duration || 0) || 0;
     const targetTokens = targetName.split(/\s+/).filter(token => token.length >= 3);
     let best = null;
@@ -407,7 +534,8 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
       targetTokens.forEach(token => { if (haystack.includes(token)) tokenHits += 1; });
       score += tokenHits * 9;
       if (targetDuration && song.duration && Math.abs(song.duration - targetDuration) <= 8000) score += 10;
-      if (/翻唱|cover|伴奏|karaoke|纯音乐|instrumental/i.test(name)) score -= 18;
+      if (/翻唱|cover|伴奏|karaoke|纯音乐|instrumental|dj|慢摇/i.test(name)) score -= 25;
+      if (/(^|[\s\/·])(DJ|dj)[\u4e00-\u9fff\w]*/i.test(artist)) score -= 35;
       if (!best || score > best.score) best = { song, score };
     });
     return best && best.score >= 40 ? String(best.song.id) : '';
@@ -418,7 +546,7 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
   const biliLane = [];
   const fallbackLane = [];
 
-  const anchorsForSimi = seeds.anchorSongs.slice(0, 6);
+  const anchorsForSimi = pickRandomSubset(seeds.anchorSongs, 5);
   await Promise.allSettled(anchorsForSimi.map(async (anchor, anchorIndex) => {
     try {
       if (typeof simiSongApi !== 'function') return;
@@ -435,27 +563,30 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
         (Number(anchor.raw && anchor.raw.completed) || 0) * 2 +
         (Number(anchor.listenMs) || 0) / 60000;
       list.forEach((song, index) => {
+        const jitter = Math.floor(Math.random() * 8) - 4;
         similarLane.push({
           song,
           reason: '因为你常听《' + anchorLabel + '》',
           tag: '相似推荐',
-          score: 128 - anchorIndex * 6 - index * 3 + Math.min(12, anchorQuality) - recommendationNoisePenalty(song, tasteText),
+          score: 128 - anchorIndex * 6 - index * 3 + Math.min(12, anchorQuality) - recommendationNoisePenalty(song, tasteText) + jitter,
         });
       });
     } catch (_) {}
   }));
 
-  await Promise.allSettled(seeds.artists.slice(0, 3).map(async (artist, artistIndex) => {
+  const rotatedArtists = pickRandomSubset(seeds.artists, 3);
+  await Promise.allSettled(rotatedArtists.map(async (artist, artistIndex) => {
     try {
       const found = await searchNcm(artist, 8);
       const normArtist = tasteNormalizeText(artist);
       found.forEach((song, index) => {
         if (!normArtist || !tasteNormalizeText(song.artist).includes(normArtist)) return;
+        const jitter = Math.floor(Math.random() * 6) - 3;
         artistLane.push({
           song,
           reason: '因为你常听 ' + artist,
           tag: '同歌手',
-          score: 96 - artistIndex * 5 - index * 3 - recommendationNoisePenalty(song, tasteText),
+          score: 96 - artistIndex * 5 - index * 3 - recommendationNoisePenalty(song, tasteText) + jitter,
         });
       });
     } catch (_) {}
@@ -463,9 +594,9 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
 
   const derivedArtistCounts = new Map();
   similarLane.forEach(item => {
-    String(item.song && item.song.artist || '').split(/\s*\/\s*/).forEach(name => {
+    String(item.song && item.song.artist || '').split(/\s*[\/,|&、]\s*/).forEach(name => {
       const key = name.trim();
-      if (!key || /未知|unknown/i.test(key)) return;
+      if (!key || /未知|unknown/i.test(key) || /(^|[\s\/·])(DJ|dj)[\u4e00-\u9fff\w]*/i.test(key)) return;
       derivedArtistCounts.set(key, (derivedArtistCounts.get(key) || 0) + 1);
     });
   });
@@ -474,18 +605,20 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
     .filter(([name]) => !seedArtistKeys.has(tasteNormalizeText(name)))
     .sort((a, b) => b[1] - a[1])
     .map(entry => entry[0])
-    .slice(0, 2);
-  await Promise.allSettled(derivedArtists.map(async (artist, artistIndex) => {
+    .slice(0, 4);
+  const rotatedDerivedArtists = pickRandomSubset(derivedArtists, 2);
+  await Promise.allSettled(rotatedDerivedArtists.map(async (artist, artistIndex) => {
     try {
       const found = await searchNcm(artist, 6);
       const normArtist = tasteNormalizeText(artist);
       found.forEach((song, index) => {
         if (!normArtist || !tasteNormalizeText(song.artist).includes(normArtist)) return;
+        const jitter = Math.floor(Math.random() * 6) - 3;
         artistLane.push({
           song,
           reason: '和你常听的歌同风格：' + artist,
           tag: '同风格歌手',
-          score: 84 - artistIndex * 4 - index * 3 - recommendationNoisePenalty(song, tasteText),
+          score: 84 - artistIndex * 4 - index * 3 - recommendationNoisePenalty(song, tasteText) + jitter,
         });
       });
     } catch (_) {}
@@ -494,47 +627,52 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
   const anchorSignatures = seeds.anchorSongs.map(recommendationAnchorSignature);
   const seenBiliAnchorCores = new Set();
   const biliAnchorQueries = seeds.anchorSongs
-    .filter(anchor => /[\u4e00-\u9fff]/.test(anchor.name || ''))
     .map(anchor => ({ anchor, query: recommendationBiliCore(cleanTasteQuery(anchor.name)) }))
     .filter(item => {
-      if (!item.query) return false;
+      if (!item.query || item.query.length < 2) return false;
       const coreKey = tasteNormalizeText(item.query);
       if (!coreKey || seenBiliAnchorCores.has(coreKey)) return false;
       seenBiliAnchorCores.add(coreKey);
       return true;
-    })
-    .slice(0, 3);
+    });
+  const rotatedBiliAnchorQueries = pickRandomSubset(biliAnchorQueries, 4);
 
   const biliSearch = async (query, label) => {
     if (!biliApi || typeof biliApi.handleBiliSearch !== 'function') return [];
     try {
       const result = await recommendationWithTimeout(
-        biliApi.handleBiliSearch(query, 10, biliCookie, 0),
+        biliApi.handleBiliSearch(query, 15, biliCookie, 0),
         7000, label || 'BILI_RECOMMEND_TIMEOUT'
       );
-      return (result && result.songs) || [];
+      const rawSongs = (result && result.songs) || [];
+      // 优先按播放量降序排序，确保挑出来的是全网公认的高品质热门，而不是几百播放的低质杂音
+      return rawSongs.slice().sort((a, b) => (Number(b.playCount) || 0) - (Number(a.playCount) || 0));
     } catch (_) {
       return [];
     }
   };
 
-  await Promise.allSettled(biliAnchorQueries.map(async (item, anchorIndex) => {
+  await Promise.allSettled(rotatedBiliAnchorQueries.map(async (item, anchorIndex) => {
     const songs = await biliSearch(item.query, 'BILI_ANCHOR_TIMEOUT');
-    let taken = 0;
-    songs.forEach((song, index) => {
-      if (!song || !song.bvid || taken >= 2) return;
-      if (!recommendationBiliMusicLike(song)) return;
-      if (!recommendationBiliLooksRelevant(song, item.query)) return;
-      if (recommendationBiliDuplicatesAnchor(song, anchorSignatures)) return;
-      if (song.isCompilation && taken >= 1) return;
+    const candidates = songs.filter(song => {
+      if (!song || !song.bvid) return false;
+      if (!recommendationBiliMusicLike(song)) return false;
+      if (!recommendationBiliLooksRelevant(song, item.query)) return false;
+      if (recommendationBiliDuplicatesAnchor(song, anchorSignatures)) return false;
+      return true;
+    });
+    // 从前 6 个优质候选里随机挑选 2 个，打破永远是第 1、2 首的死锁
+    const pool = candidates.slice(0, 6);
+    const chosen = pickRandomSubset(pool, 2);
+    chosen.forEach((song, idx) => {
       const anchorLabel = cleanTasteQuery(item.anchor.name) || item.anchor.name;
+      const jitter = Math.floor(Math.random() * 6) - 3;
       biliLane.push({
         song,
         reason: '因为你常听《' + anchorLabel + '》，B 站上这些能完整听完',
         tag: song.isCompilation ? 'B 站合集' : 'B 站完整版',
-        score: 150 - anchorIndex * 6 - index * 3 - recommendationBiliScorePenalty(song),
+        score: 150 - anchorIndex * 6 - idx * 3 - recommendationBiliScorePenalty(song) + jitter,
       });
-      taken += 1;
     });
   }));
 
@@ -547,24 +685,27 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
       if (!item.core || !coreKey || seenKeywordCores.has(coreKey)) return false;
       seenKeywordCores.add(coreKey);
       return true;
-    })
-    .slice(0, 2);
+    });
+  const rotatedBiliKeywords = pickRandomSubset(biliKeywords, 2);
 
-  await Promise.allSettled(biliKeywords.map(async (item, keywordIndex) => {
+  await Promise.allSettled(rotatedBiliKeywords.map(async (item, keywordIndex) => {
     const songs = await biliSearch(item.core, 'BILI_KEYWORD_TIMEOUT');
-    let taken = 0;
-    songs.forEach((song, index) => {
-      if (!song || !song.bvid || taken >= 2) return;
-      if (!recommendationBiliMusicLike(song)) return;
-      if (!recommendationBiliLooksRelevant(song, item.core)) return;
-      if (song.isCompilation && taken >= 1) return;
+    const candidates = songs.filter(song => {
+      if (!song || !song.bvid) return false;
+      if (!recommendationBiliMusicLike(song)) return false;
+      if (!recommendationBiliLooksRelevant(song, item.core)) return false;
+      return true;
+    });
+    const pool = candidates.slice(0, 6);
+    const chosen = pickRandomSubset(pool, 2);
+    chosen.forEach((song, idx) => {
+      const jitter = Math.floor(Math.random() * 6) - 3;
       biliLane.push({
         song,
         reason: '你常搜「' + item.keyword + '」，这条 B 站音频能完整听完',
         tag: song.isCompilation ? 'B 站合集' : 'B 站完整版',
-        score: 96 - keywordIndex * 5 - index * 3 - recommendationBiliScorePenalty(song),
+        score: 96 - keywordIndex * 5 - idx * 3 - recommendationBiliScorePenalty(song) + jitter,
       });
-      taken += 1;
     });
   }));
 
@@ -572,6 +713,20 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
   async function loadFallbackLane() {
     if (fallbackLoaded) return;
     fallbackLoaded = true;
+    if (biliApi && typeof biliApi.handleBiliSearch === 'function') {
+      try {
+        const topBili = await biliSearch('精选热门歌曲 完整版', 'BILI_HOT_FALLBACK');
+        topBili.slice(0, 15).forEach((song, index) => {
+          if (!song || !song.bvid || !recommendationBiliMusicLike(song)) return;
+          fallbackLane.push({
+            song,
+            reason: '全网高播放量热门好歌',
+            tag: '热门金曲',
+            score: 70 - index * 2 - recommendationBiliScorePenalty(song),
+          });
+        });
+      } catch (_) {}
+    }
     if (!ncmApi.playlist_track_all) return;
     try {
       const tr = await recommendationWithTimeout(
@@ -592,13 +747,14 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
   }
 
   const pickedArtistCounts = Object.create(null);
-  function takeLane(lane, quota) {
+  function takeLane(lane, quota, minScore = 0) {
     const out = [];
     (Array.isArray(lane) ? lane : [])
       .slice()
       .sort((a, b) => b.score - a.score)
       .forEach(item => {
         if (out.length >= quota) return;
+        if (item.score < minScore) return;
         const song = item.song;
         if (!song || !song.id) return;
         if (!ncmSongIsFullyPlayable(song, ctx)) return;
@@ -606,11 +762,16 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
         const titleKey = tasteTitleKey(song);
         if (!titleKey || seenIds.has(idKey) || seenKeys.has(titleKey) || heardKeys.has(titleKey)) return;
         if (trashKeys.has(titleKey) || skipKeys.has(titleKey)) return;
-        const artistKey = tasteArtistKey(song);
-        if (artistKey && (pickedArtistCounts[artistKey] || 0) >= 2) return;
-        if (artistKey) pickedArtistCounts[artistKey] = (pickedArtistCounts[artistKey] || 0) + 1;
-        const skipPenalty = artistKey ? Math.min(30, (skipArtists.get(artistKey) || 0) * 6) : 0;
+        const artistKeys = tasteAllArtistKeys(song);
+        // 任何一位参与歌手（含合作歌手/混音DJ）整条日推最多 2 首，避免一路 simi 塞成同一个人的歌单
+        if (artistKeys.some(k => (pickedArtistCounts[k] || 0) >= 2)) return;
+        const skipPenalty = artistKeys.length
+          ? Math.min(30, Math.max(...artistKeys.map(k => (skipArtists.get(k) || 0) * 6)))
+          : 0;
         if (item.score - skipPenalty < 0) return;
+        artistKeys.forEach(k => {
+          pickedArtistCounts[k] = (pickedArtistCounts[k] || 0) + 1;
+        });
         seenIds.add(idKey);
         seenKeys.add(titleKey);
         song.feedReason = item.reason;
@@ -620,16 +781,20 @@ async function fetchTasteAnchoredNcmRecommendations(ncmApi, limit = 24, clientSe
     return out;
   }
 
-  const similarPicked = takeLane(similarLane, Math.ceil(limit * 0.6));
-  const artistPicked = takeLane(artistLane, Math.ceil(limit * 0.22));
-  const biliPicked = takeLane(biliLane, Math.max(2, limit - similarPicked.length - artistPicked.length));
+  // 当用户未登录网易云或主要听 B 站时，B 站高质量完整音频才是真正的宝藏池，
+  // 大幅提升 B 站占比（至少 50%），网易云仅提取无噪音、高分（>=70）的优质相似歌曲
+  const biliTarget = Math.max(Math.floor(limit * 0.55), limit - 10);
+  const biliPicked = takeLane(biliLane, biliTarget, 40);
+  const similarPicked = takeLane(similarLane, Math.ceil((limit - biliPicked.length) * 0.7), 70);
+  const artistPicked = takeLane(artistLane, Math.max(0, limit - biliPicked.length - similarPicked.length), 60);
 
+  // B 站优质完整版 + 网易云高分相似交叉穿插，既有原汁原味的喜好，又有同风格好歌
   const picked = [];
-  let si = 0, ai = 0, bi = 0;
-  while (picked.length < limit && (si < similarPicked.length || ai < artistPicked.length || bi < biliPicked.length)) {
-    for (let i = 0; i < 2 && si < similarPicked.length && picked.length < limit; i++) picked.push(similarPicked[si++]);
-    if (ai < artistPicked.length && picked.length < limit) picked.push(artistPicked[ai++]);
+  let bi = 0, si = 0, ai = 0;
+  while (picked.length < limit && (bi < biliPicked.length || si < similarPicked.length || ai < artistPicked.length)) {
     if (bi < biliPicked.length && picked.length < limit) picked.push(biliPicked[bi++]);
+    if (si < similarPicked.length && picked.length < limit) picked.push(similarPicked[si++]);
+    if (ai < artistPicked.length && picked.length < limit) picked.push(artistPicked[ai++]);
   }
   if (picked.length < limit) {
     await loadFallbackLane();
